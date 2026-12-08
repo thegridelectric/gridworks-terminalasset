@@ -189,11 +189,13 @@ no boiler or with two zones adjust larch's layout and decode it again as a
 
 ### In a container
 
-Each push to `dev` that changes the code, the Modelica, the lock or the
-image files builds one image for linux/amd64 and linux/arm64 and pushes
-it to `ghcr.io/thegridelectric/gwta`, tagged `<YYYYMMDD>__<short sha>`
-(the commit's UTC date and its first seven hex) and `latest`. Pin the
-dated tag; the full commit sha is inside the image as the label
+Every push that changes the code, the Modelica, the lock or the image
+files builds one image for linux/amd64 and linux/arm64, each platform on
+its own runner, and pushes it to `ghcr.io/thegridelectric/gwta`, tagged
+`<YYYYMMDD>__<short sha>` (the commit's UTC date and its first seven
+hex); a push to `dev` also moves `latest`. A branch's image is what an
+experiment pins before the branch merges. Pin the dated tag; the full
+commit sha is inside the image as the label
 `org.opencontainers.image.revision`.
 
 The image generates the three FMUs, `/opt/gwta/KatahdinPlant.fmu`,

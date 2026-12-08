@@ -1,23 +1,18 @@
 name: Image
 
 # Build the plant image and push it to GHCR for linux/amd64 and
-# linux/arm64. Each push to dev publishes two tags: `latest`, and
-# `<YYYYMMDD>__<short sha>` (the commit's UTC date and its first seven
-# hex), which is the one to pin. The tag is a function of the commit
-# alone, so it can be written down before the build runs and a rebuild of
-# the same commit gets the same tag. The full sha is inside the image as
-# the label org.opencontainers.image.revision.
-#
-# Each architecture compiles its own FMUs in the build's fmu stage, since
-# an FMU's binary is for the processor it was built on, and the
-# OpenModelica compiler does not build an FMU under QEMU. So each
-# architecture builds on a runner of its own kind and pushes its image by
-# digest, and the merge job puts the two digests under the tags as one
-# multi-arch manifest.
+# linux/arm64. Every push to any branch publishes the
+# tag `<YYYYMMDD>__<short sha>` (the commit's UTC date and its first
+# seven hex), which is the one to pin; a dev commit also moves `latest`.
+# The tag is a function of the commit alone, so it can be written down
+# before the build runs and a rebuild of the same commit gets the same
+# tag, and a branch image is what an experiment pins before the branch
+# merges. The full sha is inside the image as the label
+# org.opencontainers.image.revision.
 
 on:
   push:
-    branches: [dev]
+    branches: ["**"]
     paths:
       - "src/**"
       - "modelica/**"
@@ -33,79 +28,97 @@ env:
 
 jobs:
   build:
+    # Each platform builds on its own runner, so arm64 is native rather than
+    # emulated, and pushes by digest; layers cache in GitHub's Actions cache
+    # per platform, so an unchanged lock costs a copy of the source. The
+    # FMUs compile in the build's fmu stage and an FMU's binary is for the
+    # processor it was built on, which OpenModelica does not do under QEMU.
     strategy:
       matrix:
         include:
           - platform: linux/amd64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - platform: linux/arm64
             runner: ubuntu-24.04-arm
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
-      - name: Name the platform
-        id: platform
-        run: |
-          echo "pair=${{ matrix.platform }}" | tr / - >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@v7
-        id: build
+      - id: build
+        uses: docker/build-push-action@v7
         with:
           context: .
           target: plant
           platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.platform }}
           labels: |
             org.opencontainers.image.revision=${{ github.sha }}
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
-      - name: Keep the digest for the merge
+      - name: Record the digest
         run: |
           mkdir -p /tmp/digests
-          digest="${{ steps.build.outputs.digest }}"
-          touch "/tmp/digests/${digest#sha256:}"
-      - uses: actions/upload-artifact@v4
+          touch "/tmp/digests/${DIGEST#sha256:}"
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+      - uses: actions/upload-artifact@v7
         with:
-          name: digest-${{ steps.platform.outputs.pair }}
+          name: digest-${{ matrix.platform == 'linux/amd64' && 'amd64' || 'arm64' }}
           path: /tmp/digests/*
           if-no-files-found: error
           retention-days: 1
 
   merge:
-    runs-on: ubuntu-latest
+    # One manifest list under the commit's tag, from the two digests.
+    # `latest` moves only when this commit is dev's tip at merge time (dev
+    # is this repo's deploy branch), so two pushes close together cannot
+    # leave it on the older one.
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@v7
-      - name: Compute the image tag
-        id: tag
-        run: |
-          echo "tag=$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d HEAD)__$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: /tmp/digests
           pattern: digest-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v3
+      - name: Compute the image tags
+        id: tag
+        run: |
+          tag="$(TZ=UTC git show -s --format=%cd --date=format-local:%Y%m%d HEAD)__$(git rev-parse --short=7 HEAD)"
+          tags="--tag $IMAGE:$tag"
+          if [[ "$GITHUB_REF" == "refs/heads/dev" && "$(git ls-remote origin refs/heads/dev | cut -f1)" == "$GITHUB_SHA" ]]; then
+            tags="$tags --tag $IMAGE:latest"
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@v4
       - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Put the two digests under the tags
+      - name: Create the manifest list
         working-directory: /tmp/digests
+        env:
+          TAGS: ${{ steps.tag.outputs.tags }}
+          TAG: ${{ steps.tag.outputs.tag }}
         run: |
-          docker buildx imagetools create \
-            -t "$IMAGE:latest" \
-            -t "$IMAGE:${{ steps.tag.outputs.tag }}" \
+          docker buildx imagetools create $TAGS \
+            --annotation "index:org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}" \
             $(printf "$IMAGE@sha256:%s " *)
-          docker buildx imagetools inspect "$IMAGE:${{ steps.tag.outputs.tag }}"
+          docker buildx imagetools inspect "$IMAGE:$TAG"
